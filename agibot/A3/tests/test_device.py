@@ -1719,7 +1719,13 @@ class RpcDispatchTests(unittest.TestCase):
 
         loco = self.plugins["loco"]
         nodes = Mock()
-        card = device.LocoServoPlugin(nodes, acceleration=loco.ACCEL, motion=loco)
+        card = device.LocoServoPlugin(
+            nodes, acceleration=loco.ACCEL, motion=loco,
+            live_options={
+                "live_topic": "/test/velocity", "live_vx_max": 0.1, "live_wz_max": 0.2,
+                "live_watchdog_ms": 300, "live_max_obs_age_ms": 400,
+            },
+        )
         self.addCleanup(card.stop)
         self.assertEqual(card.dispatch("start", {"input_topic": "/test/velocity"})["state"], "running")
         receive = nodes.core.create_subscription.call_args.args[2]
@@ -1731,6 +1737,33 @@ class RpcDispatchTests(unittest.TestCase):
         card.dispatch("stop", {})
         self._wait_until(lambda: loco._thread is None)
         self.assertEqual(self._loco_payloads()[-1]["data"]["forward_velocity"], 0.0)
+
+    def test_loco_servo_live_wiring_is_opt_in_and_uses_existing_loco(self):
+        self.assertTrue(self.plugins["loco_servo"].dispatch("info", {})["dry_run"])
+        for live, loco_enabled, vx in ((True, True, 0.05), (True, False, 0.05),
+                                       (True, True, 0.0), ("true", True, 0.05)):
+            with self.subTest(live=live, loco_enabled=loco_enabled, vx=vx):
+                config = {
+                    **self.config,
+                    "plugins": {
+                        "loco": {"enabled": loco_enabled},
+                        "loco_servo": {
+                            "enabled": True, "live": live, "live_topic": "/test/a3_live/cmd",
+                            "live_vx_max": vx, "live_wz_max": 0.0,
+                            "live_watchdog_ms": 300, "live_max_obs_age_ms": 400,
+                        },
+                    },
+                }
+                plugins, _ = build_bundle_plugins(config)
+                if live is not True:
+                    self.assertTrue(plugins["loco_servo"].dispatch("info", {})["dry_run"])
+                elif loco_enabled and vx:
+                    self.assertIs(plugins["loco_servo"]._motion, plugins["loco"])
+                    info = plugins["loco_servo"].dispatch("info", {})
+                    self.assertFalse(info["dry_run"])
+                    self.assertEqual(info["state"], "idle")
+                else:
+                    self.assertNotIn("loco_servo", plugins)
 
     def test_loco_servo_backend_brakes_when_the_command_lease_expires(self):
         loco = self.plugins["loco"]

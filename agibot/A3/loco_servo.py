@@ -1,7 +1,8 @@
-"""A3 velocity-stream input. The first integration runs in preview mode."""
+"""A3 velocity-stream input, with preview as the deployment default."""
 
 import json
 import math
+import re
 import threading
 import time
 from copy import deepcopy
@@ -35,7 +36,8 @@ _PREVIEW_INTERFACE = {
 
 
 class LocoServoPlugin:
-    def __init__(self, nodes, *, acceleration, motion=None, clock=None, wall_clock=None):
+    def __init__(self, nodes, *, acceleration, motion=None, live_options=None,
+                 clock=None, wall_clock=None):
         self._nodes = nodes
         forward_step = acceleration["forward"] / EXPECTED_HZ
         yaw_step = math.radians(acceleration["angular"]) / EXPECTED_HZ
@@ -44,6 +46,9 @@ class LocoServoPlugin:
         self._interface["limits"]["max_delta_per_step"] = [forward_step] * 5 + [yaw_step]
         self._interface["limits"]["zero_immediate"] = True
         self._interface["dry_run"] = motion is None
+        self._live_topic = None
+        if motion is not None:
+            self._configure_live(live_options or {})
         self._motion = motion
         self._motion_owner = None
         self._clock = clock if clock is not None else lambda: int(time.monotonic() * 1000)
@@ -58,9 +63,45 @@ class LocoServoPlugin:
         self._expires_at_ms = None
         self._last_result = None
 
+    def _configure_live(self, options):
+        topic = options.get("live_topic")
+        if (
+            not isinstance(topic, str)
+            or not re.fullmatch(r"(?:/[a-zA-Z_][a-zA-Z0-9_]*)+", topic)
+            or topic == "/actucore/navi/cmd"
+            or any(part == "preview" or part.endswith("_preview") for part in topic.split("/"))
+        ):
+            raise ValueError("live_topic must be a dedicated absolute ROS topic")
+        self._live_topic = topic
+
+        limits = self._interface["limits"]
+        for index, name in ((0, "live_vx_max"), (5, "live_wz_max")):
+            value = options.get(name)
+            if type(value) not in (int, float) or not 0 <= value <= limits["upper"][index]:
+                raise ValueError(f"{name} must be between 0 and {limits['upper'][index]}")
+            limits["upper"][index] = value
+            limits["lower"][index] = -value
+        if not any(limits["upper"]):
+            raise ValueError("live motion requires a nonzero speed limit on at least one axis")
+
+        rate = self._interface["rate"]
+        watchdog = options.get("live_watchdog_ms")
+        if type(watchdog) is not int or not 1000 / EXPECTED_HZ < watchdog <= WATCHDOG_MS:
+            raise ValueError(f"live_watchdog_ms must exceed one command period and be at most {WATCHDOG_MS}")
+        obs_age = options.get("live_max_obs_age_ms")
+        if type(obs_age) is not int or not 0 < obs_age <= rate["max_obs_age_ms"]:
+            raise ValueError(f"live_max_obs_age_ms must be between 1 and {rate['max_obs_age_ms']}")
+        rate["watchdog_ms"] = watchdog
+        rate["max_obs_age_ms"] = obs_age
+
     def get_tool(self):
+        description = (
+            "A3 实走速度流。启动后从配置的专用话题接收指令并驱动底盘。"
+            if self._motion is not None
+            else "A3 连续速度流预览，显示校验结果和目标速度，部署后不驱动机器人。"
+        )
         return tool(
-            "loco_servo", "actuator", "A3 连续速度流预览，显示校验结果和目标速度，部署后不驱动机器人。",
+            "loco_servo", "actuator", description,
             {
                 "type": "object",
                 "properties": {
@@ -70,6 +111,7 @@ class LocoServoPlugin:
                 },
                 "required": ["action"],
                 "x-resource": ["base", "leg"],
+                **({"x-is-dangerous": True} if self._motion is not None else {}),
                 "x-hooks": {"on_interrupt_motion": {"action": "stop"},
                             "on_interrupt_all": {"action": "stop"}},
             },
@@ -90,6 +132,8 @@ class LocoServoPlugin:
             topic = (args.get("input_topic") or next(iter(topics), "")).strip()
             if not topic:
                 return {"state": "error", "reason": "请连接一路 control/velocity 输入"}
+            if self._live_topic is not None and topic != self._live_topic:
+                return {"state": "error", "reason": f"实走只接受专用话题 {self._live_topic}"}
             with self._lifecycle:
                 if self._topic != topic:
                     self._close()
@@ -110,10 +154,10 @@ class LocoServoPlugin:
             self._motion_owner = self._motion.open_velocity_stream()
         sink = ControlSink(
             self._interface, self._apply_preview,
-            on_watchdog=self._clear_preview, on_abort=self._clear_preview,
+            on_watchdog=self._end_expired_stream, on_abort=self._end_expired_stream,
             clock=self._clock, wall_clock=self._wall_clock,
             require_observation=True, require_live_lease=True,
-            future_tolerance_ms=100, max_ttl_ms=WATCHDOG_MS,
+            future_tolerance_ms=100, max_ttl_ms=self._interface["rate"]["watchdog_ms"],
             min_stamp_ms=self._wall_clock(),
         )
         sink.rebase(ZERO_TWIST)
@@ -148,6 +192,9 @@ class LocoServoPlugin:
             command = None
         with self._lock:
             if sink is not self._session or self._motion_faulted():
+                return
+            # A packet arriving just before the timer must not revive expired motion.
+            if self._motion is not None and self._expire_lease():
                 return
             reason = self._outside_velocity_limits(command, sink.descriptor)
             if reason:
@@ -192,13 +239,22 @@ class LocoServoPlugin:
     def _motion_faulted(self):
         return self._motion is not None and self._motion_owner is None
 
+    def _end_expired_stream(self):
+        self._release_motion()
+        self._clear_preview()
+
+    def _expire_lease(self):
+        if self._expires_at_ms is None or self._clock() < self._expires_at_ms:
+            return False
+        self._end_expired_stream()
+        self._last_result = {"verdict": "dropped", "reason": "command lease expired"}
+        return True
+
     def _tick(self, sink):
         with self._lock:
             if sink is self._session and not self._motion_faulted():
                 outcome = sink.tick()
-                if self._expires_at_ms is not None and self._clock() >= self._expires_at_ms:
-                    self._clear_preview()
-                    self._last_result = {"verdict": "dropped", "reason": "command lease expired"}
+                self._expire_lease()
                 self._remember(outcome)
 
     def _remember(self, outcome):
@@ -224,6 +280,7 @@ class LocoServoPlugin:
                 "state": state,
                 "input": self._topic,
                 "dry_run": self._motion is None,
+                "live_topic": self._live_topic,
                 "preview_velocity": list(self._preview),
                 "last": self._last_result,
                 "control_interface": deepcopy(self._interface),

@@ -1,14 +1,25 @@
 import json
 import math
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from agibot.A3 import simulate_navi
 from agibot.A3.loco_servo import LocoServoPlugin, WATCHDOG_MS, ZERO_TWIST
 from agibot.A3.simulate_navi import AXES, FORWARD, command_message
 
 
 class LocoServoReceiveTests(unittest.TestCase):
+    LIVE_OPTIONS = {
+        "live_topic": "/test/a3_live/cmd",
+        "live_vx_max": 0.05,
+        "live_wz_max": 0.15,
+        "live_watchdog_ms": 300,
+        "live_max_obs_age_ms": 400,
+    }
+
     def setUp(self):
         self.now = 1000
         self.nodes = Mock()
@@ -96,10 +107,11 @@ class LocoServoReceiveTests(unittest.TestCase):
         motion.submit_velocity_stream.side_effect = RuntimeError("motion owner lost")
         plugin = LocoServoPlugin(
             self.nodes, acceleration={"forward": 0.5, "angular": 90.0},
-            motion=motion, clock=lambda: self.now, wall_clock=lambda: self.now,
+            motion=motion, live_options=self.LIVE_OPTIONS,
+            clock=lambda: self.now, wall_clock=lambda: self.now,
         )
         self.addCleanup(plugin.stop)
-        plugin.dispatch("start", {"input_topic": "/test/motion"})
+        plugin.dispatch("start", {"input_topic": self.LIVE_OPTIONS["live_topic"]})
         receive = self.nodes.core.create_subscription.call_args.args[2]
 
         receive(self.command())
@@ -111,6 +123,81 @@ class LocoServoReceiveTests(unittest.TestCase):
         self.assertEqual(info["preview_velocity"], list(ZERO_TWIST))
         motion.submit_velocity_stream.assert_called_once()
         motion.close_velocity_stream.assert_called_once()
+
+    def test_live_topic_and_caps_are_checked_before_forwarding(self):
+        motion = Mock()
+        plugin = LocoServoPlugin(
+            self.nodes, acceleration={"forward": 0.5, "angular": 90.0},
+            motion=motion, live_options=self.LIVE_OPTIONS,
+            clock=lambda: self.now, wall_clock=lambda: self.now,
+        )
+        self.addCleanup(plugin.stop)
+        rejected = plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        self.assertEqual(rejected["state"], "error")
+        motion.open_velocity_stream.assert_not_called()
+
+        reply = plugin.dispatch("start", {"input_topic": self.LIVE_OPTIONS["live_topic"]})
+        self.assertFalse(reply["dry_run"])
+        interface = reply["control_interface"]
+        self.assertEqual(interface["limits"]["upper"], [0.05, 0, 0, 0, 0, 0.15])
+        self.assertEqual(interface["rate"]["watchdog_ms"], 300)
+        self.assertEqual(interface["rate"]["max_obs_age_ms"], 400)
+        receive = self.nodes.core.create_subscription.call_args.args[2]
+        receive(self.command(values=[0.06, 0, 0, 0, 0, 0]))
+        self.assertEqual(plugin.dispatch("info", {})["last"]["verdict"], "rejected")
+        receive(self.command(ttl_ms=301))
+        self.assertEqual(plugin.dispatch("info", {})["last"]["verdict"], "rejected")
+        motion.submit_velocity_stream.assert_not_called()
+
+    def test_invalid_live_options_do_not_create_a_motion_card(self):
+        invalid_options = (
+            ({"live_topic": "/actucore/a3_016_preview/cmd"}, "live_topic"),
+            ({"live_topic": "/actucore/navi/cmd"}, "live_topic"),
+            ({"live_watchdog_ms": None}, "live_watchdog_ms"),
+            ({"live_max_obs_age_ms": None}, "live_max_obs_age_ms"),
+            ({"live_vx_max": True}, "live_vx_max"),
+        )
+        for overrides, field in invalid_options:
+            with self.subTest(field=field, options=overrides):
+                motion = Mock()
+                with self.assertRaisesRegex(ValueError, field):
+                    LocoServoPlugin(
+                        self.nodes, acceleration={"forward": 0.5, "angular": 90.0},
+                        motion=motion, live_options={**self.LIVE_OPTIONS, **overrides},
+                    )
+                motion.open_velocity_stream.assert_not_called()
+
+    def test_live_expired_lease_cannot_be_revived_by_a_new_packet(self):
+        for timer_runs_first in (False, True):
+            with self.subTest(timer_runs_first=timer_runs_first):
+                motion = Mock()
+                plugin = LocoServoPlugin(
+                    self.nodes, acceleration={"forward": 0.5, "angular": 90.0},
+                    motion=motion, live_options=self.LIVE_OPTIONS,
+                    clock=lambda: self.now, wall_clock=lambda: self.now,
+                )
+                self.addCleanup(plugin.stop)
+                start = {"input_topic": self.LIVE_OPTIONS["live_topic"]}
+                plugin.dispatch("start", start)
+                old_receive = self.nodes.core.create_subscription.call_args.args[2]
+                old_receive(self.command())
+                self.now += 100
+                if timer_runs_first:
+                    self.nodes.robot.create_timer.call_args.args[1]()
+                old_receive(self.command(seq=2))
+                self.assertEqual(plugin.dispatch("info", {})["state"], "error")
+                self.assertEqual(plugin.dispatch("info", {})["last"]["reason"], "command lease expired")
+                motion.close_velocity_stream.assert_called_once()
+                motion.submit_velocity_stream.assert_called_once()
+                self.assertEqual(plugin.dispatch("start", start)["state"], "error")
+                motion.open_velocity_stream.assert_called_once()
+
+                plugin.dispatch("stop", {})
+                self.assertEqual(plugin.dispatch("start", start)["state"], "running")
+                old_receive(self.command(seq=3))
+                motion.submit_velocity_stream.assert_called_once()
+                self.nodes.core.create_subscription.call_args.args[2](self.command())
+                self.assertEqual(motion.submit_velocity_stream.call_count, 2)
 
     def test_invalid_json_and_non_object_are_rejected(self):
         for text in ("{broken", "[]"):
@@ -155,6 +242,24 @@ class LocoServoReceiveTests(unittest.TestCase):
 
 
 class NaviPayloadTests(unittest.TestCase):
+    def test_single_phase_uses_the_requested_stop_policy_and_descriptor(self):
+        with tempfile.TemporaryDirectory() as folder:
+            descriptor = {"joint_names": AXES, "rate": {"watchdog_ms": 150}}
+            path = Path(folder) / "descriptor.json"
+            path.write_text(json.dumps(descriptor), encoding="utf-8")
+            args = [
+                "simulate_navi.py", "--publish", "--topic", "/test/a3_live/cmd",
+                "--descriptor", str(path), "--vx", "0.03", "--wz", "0",
+                "--duration-s", "0.3", "--end",
+            ]
+            phase = ((0.03, 0, 0, 0, 0, 0), 3)
+            for end, expected in (("zero", [phase, (ZERO_TWIST, 15)]),
+                                  ("silence", [phase])):
+                with self.subTest(end=end), patch("sys.argv", args + [end]), \
+                        patch.object(simulate_navi, "_publish") as publish:
+                    simulate_navi.main()
+                    publish.assert_called_once_with("/test/a3_live/cmd", descriptor, expected)
+
     def test_wire_format_field_values_and_descriptor_interval(self):
         descriptor = {"rate": {"watchdog_ms": 150}, "joint_names": AXES}
         first = command_message(1, FORWARD, 1000, 960, descriptor)

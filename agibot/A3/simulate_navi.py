@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -45,7 +46,7 @@ def _make_sample(seq, values, descriptor):
                       ensure_ascii=False)
 
 
-def _publish(topic, descriptor, silence):
+def _publish(topic, descriptor, stages):
     try:
         import rclpy
         from std_msgs.msg import String
@@ -62,7 +63,6 @@ def _publish(topic, descriptor, silence):
                 raise RuntimeError(f"No subscriber matched {topic}. Start loco_servo on this topic first.")
             rclpy.spin_once(node, timeout_sec=0.1)
 
-        stages = [(FORWARD, 20)] if silence else [(FORWARD, 20), (TURN, 20), (STOP, 15)]
         sequence = 0
         for values, frames in stages:
             for _ in range(frames):
@@ -78,17 +78,40 @@ def _publish(topic, descriptor, silence):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--publish", action="store_true", help="Publish to ROS 2. The default prints one frame.")
-    parser.add_argument("--topic", default=TOPIC, help="ROS 2 topic shared with loco_servo.")
+    parser.add_argument("--topic", help=f"ROS 2 topic shared with loco_servo (default: {TOPIC}).")
     parser.add_argument("--descriptor", type=Path, help="JSON file containing the downstream control interface.")
     parser.add_argument("--silence", action="store_true", help="Send forward commands and end without a zero frame.")
+    parser.add_argument("--vx", type=float, help="Forward velocity in m/s for a single phase.")
+    parser.add_argument("--wz", type=float, help="Yaw velocity in rad/s for a single phase.")
+    parser.add_argument("--duration-s", type=float, help="Duration of a single phase.")
+    parser.add_argument("--end", choices=("zero", "silence"), help="How to end a single phase.")
     args = parser.parse_args()
+    single_phase = any(value is not None for value in (args.vx, args.wz, args.duration_s, args.end))
+    if single_phase:
+        if not args.publish or not args.topic or not args.descriptor or args.silence:
+            parser.error("a single phase requires --publish, --topic and --descriptor, without --silence")
+        if args.vx is None or args.wz is None or args.duration_s is None:
+            parser.error("a single phase requires --vx, --wz and --duration-s")
+        if not all(math.isfinite(value) for value in (args.vx, args.wz, args.duration_s)):
+            parser.error("speed and duration must be finite")
+        if args.duration_s <= 0:
+            parser.error("--duration-s must be positive")
+
     try:
         descriptor = json.loads(args.descriptor.read_text(encoding="utf-8")) if args.descriptor else None
         if args.publish:
-            _publish(args.topic, descriptor, args.silence)
+            if single_phase:
+                if not isinstance(descriptor, dict) or descriptor.get("joint_names") != AXES:
+                    parser.error("--descriptor must be the loco_servo control_interface")
+                stages = [((args.vx, 0, 0, 0, 0, args.wz), math.ceil(args.duration_s * RATE_HZ))]
+                if args.end != "silence":
+                    stages.append((STOP, 15))
+            else:
+                stages = [(FORWARD, 20)] if args.silence else [(FORWARD, 20), (TURN, 20), (STOP, 15)]
+            _publish(args.topic or TOPIC, descriptor, stages)
         else:
             print(_make_sample(1, FORWARD, descriptor))
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, OverflowError) as exc:
         parser.exit(1, f"{exc}\n")
 
 
